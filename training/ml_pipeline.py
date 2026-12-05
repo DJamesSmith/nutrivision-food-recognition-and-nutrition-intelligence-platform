@@ -1,225 +1,222 @@
 import logging
 from pathlib import Path
 
+import numpy as np
+import tensorflow as tf
 from django.conf import settings
 from django.utils import timezone
+from sklearn.metrics import precision_recall_fscore_support
+from sklearn.model_selection import train_test_split
+from tensorflow.keras import layers
+from tensorflow.keras.applications import EfficientNetB0
+from tensorflow.keras.applications.efficientnet import preprocess_input
+from tensorflow.keras.optimizers import Adam
 
 from accounts.decorators import log_execution_time
 from audit.models import AuditLog
 from audit.services import log_event
-
-from .models import ModelVersion, TrainingJob
-from .services import activate_model_version
+from training.models import ModelVersion, TrainingJob
+from training.services import activate_model_version, check_dataset_for_training
 
 logger = logging.getLogger(__name__)
 
-
-# Raised when a dataset is not yet suitable for training.
-class DatasetValidationError(Exception):
-    pass
-
-
-# Dataset Validation stage. Requires at least 2 classes (a classifier needs something to discriminate between) and a minimum number of
-# images per class (settings.MIN_IMAGES_PER_CLASS_FOR_TRAINING), so a class with a handful of images doesn't silently produce a useless model.
-# Returns the class distribution on success.
-def validate_dataset_for_training(dataset):
-    distribution = list(dataset.get_class_distribution())
-
-    if len(distribution) < 2:
-        raise DatasetValidationError(f"Dataset '{dataset.name}' needs at least 2 classes to train a classifier (found {len(distribution)}).")
-
-    insufficient = [row for row in distribution if row['count'] < settings.MIN_IMAGES_PER_CLASS_FOR_TRAINING]
-    if insufficient:
-        labels = ", ".join(f"{row['class_label']} ({row['count']})" for row in insufficient)
-        raise DatasetValidationError(f"Every class needs at least {settings.MIN_IMAGES_PER_CLASS_FOR_TRAINING} images. Below threshold: {labels}.")
-
-    return distribution
+# ============================================================================
+# HOW TRAINING WORKS (read top to bottom)
+#
+#   train_efficientnet(job_id)            <- called by the Celery worker (training/tasks.py)
+#     Step 1. get_image_paths_and_labels  -> list of image files + a number for each class
+#     Step 2. train_test_split            -> 80% for training, 20% for validation
+#     Step 3. make_dataset                -> TensorFlow loads + resizes the images in batches
+#     Step 4. build_model                 -> EfficientNetB0 (pre-trained on ImageNet) + our own last layer
+#     Step 5. model.fit                   -> train only our last layer (the base is frozen)
+#     Step 6. fine_tune                   -> (optional) also train the top 20 layers of the base, slowly
+#     Step 7. evaluate_model              -> precision / recall / F1 on the validation images
+#     Step 8. model.save                  -> trained_models/v<N>/model.keras
+#     Step 9. ModelVersion + activate     -> save the results in the database, use the new model for predictions
+# ============================================================================
 
 
-# Dataset Loading stage. Reads every DatasetImage row for the dataset and builds parallel (filepath, label_index) lists, plus the ordered
-# class_labels list that fixes the output-neuron ordering — this is what makes the number of output classes fully dynamic.
-def _gather_filepaths_and_labels(dataset):
-    class_labels = sorted(dataset.images.order_by().values_list('class_label', flat=True).distinct())
-    label_to_index = {label: index for index, label in enumerate(class_labels)}
+# Step 1: read the dataset from the database.
+# Returns:
+#   paths        -> ['media/datasets/1/pizza/a.jpg', ...]
+#   labels       -> [7, ...]                         (the class number of each image)
+#   class_labels -> ['apple_pie', ..., 'pizza', ...]  (position in this list = class number = model output neuron)
+def get_image_paths_and_labels(dataset):
+    class_labels = sorted(set(dataset.images.values_list('class_label', flat=True)))
 
-    filepaths, labels = [], []
-    for image in dataset.images.all().only('image', 'class_label'):
-        filepaths.append(image.image.path)
-        labels.append(label_to_index[image.class_label])
+    paths = []
+    labels = []
+    for dataset_image in dataset.images.all():
+        paths.append(dataset_image.image.path)
+        labels.append(class_labels.index(dataset_image.class_label))
 
-    return filepaths, labels, class_labels
+    return paths, labels, class_labels
 
 
-# Full pipeline: Dataset Loading -> Dataset Validation -> Train/Val Split -> Preprocessing -> Data Augmentation -> EfficientNetB0 -> Training ->
-# Validation -> Evaluation -> Model Saving -> Model Version Registration.
+# Opens one image file and turns it into what EfficientNetB0 expects: a 224 x 224 x 3 array.
+def load_image(path, label):
+    image = tf.io.read_file(path)
+    image = tf.image.decode_image(image, channels=3, expand_animations=False)
+    image.set_shape([None, None, 3])
+    image = tf.image.resize(image, settings.EFFICIENTNET_IMG_SIZE)
+    image = preprocess_input(image)
+    return image, label
 
-# TensorFlow, NumPy and scikit-learn are imported lazily, INSIDE this function, rather than at module level. That means:
-#     - The Django web process (runserver, gunicorn, manage.py check/migrate) never needs these heavy ML dependencies installed.
-#     - Only the Celery worker process — which actually calls this function — needs the full ML stack.
-# This keeps `training/models.py`, `training/views.py`, etc. importable (and the whole project runnable/testable) without TensorFlow present.
+
+# Step 3: a tf.data.Dataset loads the images lazily, in batches of 32, instead of all at once into memory.
+def make_dataset(paths, labels, shuffle):
+    dataset = tf.data.Dataset.from_tensor_slices((paths, labels))
+    if shuffle:
+        dataset = dataset.shuffle(buffer_size=len(paths), seed=42)
+    dataset = dataset.map(load_image, num_parallel_calls=tf.data.AUTOTUNE)    # load several images in parallel
+    dataset = dataset.batch(settings.DEFAULT_TRAINING_BATCH_SIZE)
+    dataset = dataset.prefetch(tf.data.AUTOTUNE)                              # prepare the next batch while the model trains
+    return dataset
+
+
+# Step 4: build the CNN.
+#   input image -> data augmentation -> EfficientNetB0 (frozen) -> average pooling -> dropout -> softmax (one output per class)
+def build_model(num_classes):
+    # Pre-trained EfficientNetB0 without its original 1000-class output layer.
+    base_model = EfficientNetB0(include_top=False, weights='imagenet', input_shape=settings.EFFICIENTNET_INPUT_SHAPE)
+    base_model.trainable = False        # freeze it: keep what it already learned on ImageNet
+
+    inputs = layers.Input(shape=settings.EFFICIENTNET_INPUT_SHAPE)
+
+    # Data augmentation: random flips / rotations / zooms so the model sees more variety.
+    # Keras only applies these while training — they are switched off automatically for predictions.
+    x = layers.RandomFlip('horizontal')(inputs)
+    x = layers.RandomRotation(0.1)(x)
+    x = layers.RandomZoom(0.1)(x)
+
+    x = base_model(x, training=False)
+    x = layers.GlobalAveragePooling2D()(x)      # turns the feature maps into one feature vector
+    x = layers.Dropout(0.3)(x)                  # randomly drops 30% of values while training, to reduce overfitting
+    outputs = layers.Dense(num_classes, activation='softmax')(x)    # one probability per food class
+
+    model = tf.keras.Model(inputs, outputs)
+    model.compile(optimizer=Adam(learning_rate=0.001),
+                  loss='sparse_categorical_crossentropy',      # "sparse" because our labels are numbers, not one-hot vectors
+                  metrics=['accuracy'])
+    return model, base_model
+
+
+# Step 6: unfreeze the last 20 layers of EfficientNetB0 and train a bit more with a very small learning rate.
+def fine_tune(model, base_model, train_data, val_data, epochs):
+    base_model.trainable = True
+    for layer in base_model.layers[:-20]:
+        layer.trainable = False
+
+    model.compile(optimizer=Adam(learning_rate=0.00001),
+                  loss='sparse_categorical_crossentropy',
+                  metrics=['accuracy'])
+    return model.fit(train_data, validation_data=val_data, epochs=epochs, verbose=2)
+
+
+# Step 7: precision, recall and F1 on the validation images.
+# "macro" = average over classes, so every food counts equally, even if some have fewer images.
+def evaluate_model(model, val_data, val_labels):
+    probabilities = model.predict(val_data)              # shape: (number of images, number of classes)
+    predicted_labels = np.argmax(probabilities, axis=1)  # pick the class with the highest probability
+    precision, recall, f1, _ = precision_recall_fscore_support(val_labels, predicted_labels, average='macro', zero_division=0)
+    return float(precision), float(recall), float(f1)
+
+
+# The full training run for one TrainingJob.
 @log_execution_time
 def train_efficientnet(job_id):
-    job = TrainingJob.objects.select_related('dataset', 'created_by').get(pk=job_id)
+    job = TrainingJob.objects.get(pk=job_id)
+    job.status = TrainingJob.Status.STARTED
+    job.started_at = timezone.now()
+    job.save()
 
     try:
-        job.status = TrainingJob.Status.STARTED
-        job.started_at = timezone.now()
-        job.save(update_fields=['status', 'started_at'])
+        error = check_dataset_for_training(job.dataset)
+        if error:
+            raise ValueError(error)
 
-        distribution = validate_dataset_for_training(job.dataset)
-        filepaths, labels, class_labels = _gather_filepaths_and_labels(job.dataset)
-        num_classes = len(class_labels)
+        # Step 1
+        paths, labels, class_labels = get_image_paths_and_labels(job.dataset)
+        logger.info("Training job #%s: %s images, %s classes", job.id, len(paths), len(class_labels))
 
-        logger.info("Training job #%s: %s images across %s classes (%s).", job.id, len(filepaths), num_classes, distribution)
+        # Step 2 — stratify keeps the same mix of classes in both parts.
+        train_paths, val_paths, train_labels, val_labels = train_test_split(
+            paths, labels, test_size=settings.DEFAULT_VALIDATION_SPLIT, random_state=42, stratify=labels)
 
-        # ---- Lazy, worker-only imports ----
-        import numpy as np
-        import tensorflow as tf
-        from sklearn.metrics import precision_recall_fscore_support
-        from sklearn.model_selection import train_test_split
-        from tensorflow.keras import layers
-        from tensorflow.keras import models as keras_models
-        from tensorflow.keras.applications import EfficientNetB0
-        from tensorflow.keras.applications.efficientnet import preprocess_input
-        from tensorflow.keras.optimizers import Adam
+        # Step 3 — validation data is NOT shuffled, so its order matches val_labels in Step 7.
+        train_data = make_dataset(train_paths, train_labels, shuffle=True)
+        val_data = make_dataset(val_paths, val_labels, shuffle=False)
 
-        img_size = settings.EFFICIENTNET_IMG_SIZE
-        batch_size = settings.DEFAULT_TRAINING_BATCH_SIZE
+        # Step 4
+        model, base_model = build_model(num_classes=len(class_labels))
 
-        # ---- Train / Validation Split ----
-        train_paths, val_paths, train_labels, val_labels = train_test_split(filepaths, labels, test_size=settings.DEFAULT_VALIDATION_SPLIT, random_state=42, stratify=labels)
+        # Step 5
+        history = model.fit(train_data, validation_data=val_data, epochs=job.epochs, verbose=2)
 
-        # ---- Preprocessing ----
-        def _load_and_resize(path, label):
-            raw = tf.io.read_file(path)
-            image = tf.image.decode_image(raw, channels=3, expand_animations=False)
-            image.set_shape([None, None, 3])
-            image = tf.image.resize(image, img_size)
-            return image, label
-
-        # ---- Data Augmentation (training split only) ----
-        augmentation = keras_models.Sequential([
-            layers.RandomFlip('horizontal'),
-            layers.RandomRotation(0.1),
-            layers.RandomZoom(0.1),
-        ], name='augmentation')
-
-        def _build_dataset(paths, lbls, training):
-            ds = tf.data.Dataset.from_tensor_slices((paths, lbls))
-            ds = ds.map(_load_and_resize, num_parallel_calls=tf.data.AUTOTUNE)
-            if training:
-                ds = ds.shuffle(buffer_size=min(len(paths), 1000), seed=42)
-                ds = ds.map(
-                    lambda img, lbl: (augmentation(img, training=True), lbl),
-                    num_parallel_calls=tf.data.AUTOTUNE)
-            ds = ds.map(
-                lambda img, lbl: (preprocess_input(img), lbl),
-                num_parallel_calls=tf.data.AUTOTUNE)
-            return ds.batch(batch_size).prefetch(tf.data.AUTOTUNE)
-
-        train_ds = _build_dataset(train_paths, train_labels, training=True)
-        val_ds = _build_dataset(val_paths, val_labels, training=False)
-
-        # ---- EfficientNetB0 backbone (ImageNet weights, frozen) ----
-        backbone = EfficientNetB0(
-            include_top=False,
-            weights='imagenet',
-            input_shape=settings.EFFICIENTNET_INPUT_SHAPE)
-        backbone.trainable = False
-
-        inputs = layers.Input(shape=settings.EFFICIENTNET_INPUT_SHAPE)
-        x = backbone(inputs, training=False)
-        x = layers.GlobalAveragePooling2D()(x)
-        x = layers.Dropout(0.3)(x)
-        outputs = layers.Dense(num_classes, activation='softmax')(x)
-        model = keras_models.Model(inputs, outputs, name='efficientnetb0_classifier')
-
-        model.compile(optimizer=Adam(learning_rate=1e-3), loss='sparse_categorical_crossentropy', metrics=['accuracy'])
-
-        # ---- Training (classification head only) ----
-        epochs_head = job.epochs or settings.DEFAULT_TRAINING_EPOCHS_HEAD
-        history = model.fit(train_ds, validation_data=val_ds, epochs=epochs_head, verbose=2)
-
-        # ---- Optional fine-tuning: unfreeze the top of the backbone ----
+        # Step 6
         if settings.DEFAULT_TRAINING_EPOCHS_FINE_TUNE > 0:
-            backbone.trainable = True
-            for layer in backbone.layers[:-20]:
-                layer.trainable = False
+            history = fine_tune(model, base_model, train_data, val_data, settings.DEFAULT_TRAINING_EPOCHS_FINE_TUNE)
 
-            model.compile(
-                optimizer=Adam(learning_rate=1e-5),
-                loss='sparse_categorical_crossentropy',
-                metrics=['accuracy'])
-            history = model.fit(
-                train_ds, validation_data=val_ds,
-                epochs=settings.DEFAULT_TRAINING_EPOCHS_FINE_TUNE, verbose=2)
+        # Results of the last epoch
+        train_accuracy = float(history.history['accuracy'][-1])
+        val_accuracy = float(history.history['val_accuracy'][-1])
+        train_loss = float(history.history['loss'][-1])
+        val_loss = float(history.history['val_loss'][-1])
 
-        final_train_acc = float(history.history['accuracy'][-1])
-        final_val_acc = float(history.history['val_accuracy'][-1])
-        final_train_loss = float(history.history['loss'][-1])
-        final_val_loss = float(history.history['val_loss'][-1])
+        # Step 7
+        precision, recall, f1 = evaluate_model(model, val_data, val_labels)
 
-        # ---- Evaluation ----
-        # Macro-averaged precision/recall/F1: appropriate for a multiclass
-        # problem where class sizes may differ (unlike micro-averaging,
-        # it doesn't let a large class dominate the score).
-        val_predictions = model.predict(val_ds)
-        predicted_indices = np.argmax(val_predictions, axis=1)
-        precision, recall, f1, _ = precision_recall_fscore_support(val_labels, predicted_indices, average='macro', zero_division=0)
-
-        # ---- Model Saving ----
+        # Step 8
         version_label = f"v{ModelVersion.objects.count() + 1}"
-        model_dir = Path(settings.TRAINED_MODELS_DIR) / version_label
-        model_dir.mkdir(parents=True, exist_ok=True)
-        model_path = model_dir / "model.keras"
+        model_folder = Path(settings.TRAINED_MODELS_DIR) / version_label
+        model_folder.mkdir(parents=True, exist_ok=True)
+        model_path = model_folder / "model.keras"
         model.save(model_path)
 
-        # ---- TrainingJob completion ----
+        # Step 9 — save results in the database
         job.status = TrainingJob.Status.COMPLETED
         job.completed_at = timezone.now()
-        job.accuracy = final_train_acc
-        job.validation_accuracy = final_val_acc
-        job.loss = final_train_loss
-        job.validation_loss = final_val_loss
+        job.accuracy = train_accuracy
+        job.validation_accuracy = val_accuracy
+        job.loss = train_loss
+        job.validation_loss = val_loss
         job.model_path = str(model_path)
         job.save()
 
-        # ---- Model Version Registration ----
         model_version = ModelVersion.objects.create(
             version=version_label,
             architecture='EfficientNetB0',
             dataset=job.dataset,
             training_job=job,
             class_labels=class_labels,
-            num_classes=num_classes,
-            accuracy=final_train_acc,
-            validation_accuracy=final_val_acc,
-            precision=float(precision),
-            recall=float(recall),
-            f1_score=float(f1),
-            model_path=str(model_path))
+            num_classes=len(class_labels),
+            accuracy=train_accuracy,
+            validation_accuracy=val_accuracy,
+            precision=precision,
+            recall=recall,
+            f1_score=f1,
+            model_path=str(model_path),
+        )
         activate_model_version(model_version)
 
-        log_event(
-            AuditLog.EventType.TRAINING_COMPLETED, user=job.created_by,
-            description=f"Training completed for job #{job.id} — val_accuracy={final_val_acc:.4f}.",
-            reference_model='TrainingJob', reference_id=job.id,
-            metadata={'validation_accuracy': final_val_acc, 'validation_loss': final_val_loss})
-        log_event(
-            AuditLog.EventType.MODEL_UPDATED, user=job.created_by,
-            description=f"Model version {version_label} trained and activated.",
-            reference_model='ModelVersion', reference_id=model_version.id)
+        log_event(AuditLog.EventType.TRAINING_COMPLETED, user=job.created_by,
+                  description=f"Training completed for job #{job.id} — val_accuracy={val_accuracy:.4f}.",
+                  reference_model='TrainingJob', reference_id=job.id,
+                  metadata={'validation_accuracy': val_accuracy, 'validation_loss': val_loss})
+        log_event(AuditLog.EventType.MODEL_UPDATED, user=job.created_by,
+                  description=f"Model version {version_label} trained and activated.",
+                  reference_model='ModelVersion', reference_id=model_version.id)
         return model_version.id
-    except Exception as exc:
+
+    except Exception as e:
+        # Anything went wrong -> mark the job as FAILED and keep the error message to show on the job page.
         logger.exception("Training job #%s failed.", job_id)
         job.status = TrainingJob.Status.FAILED
         job.completed_at = timezone.now()
-        job.error_message = str(exc)[:2000]
-        job.save(update_fields=['status', 'completed_at', 'error_message'])
+        job.error_message = str(e)[:2000]
+        job.save()
 
-        log_event(
-            AuditLog.EventType.TRAINING_FAILED,
-            user=job.created_by,
-            description=f"Training failed for job #{job.id}: {exc}",
-            reference_model='TrainingJob', reference_id=job.id)
+        log_event(AuditLog.EventType.TRAINING_FAILED, user=job.created_by,
+                  description=f"Training failed for job #{job.id}: {e}",
+                  reference_model='TrainingJob', reference_id=job.id)
         raise

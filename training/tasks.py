@@ -1,18 +1,12 @@
 from celery import shared_task
 
+from training.ml_pipeline import train_efficientnet
 
-# Django -> Celery Task -> Redis -> Celery Worker -> EfficientNetB0 Training -> Model Artifact -> PostgreSQL Metadata.
+# Flow:  Django view  ->  Redis queue  ->  Celery worker  ->  this task  ->  train_efficientnet()
+# The web request only puts the job in the queue and returns immediately; the slow training runs here, in the worker.
+# Start the worker with:   celery -A nutrivision_food_recognition worker -l info
 
-# The HTTP request that queues this (training.api_views.train_api) returns immediately with this task's id; it never runs training
-# inline. All actual work — and all TrainingJob/ModelVersion/AuditLog writes — happens in training.ml_pipeline.train_efficientnet, which
-# this task simply invokes on the worker.
-@shared_task(bind=True, name='training.train_model_task')
-def train_model_task(self, training_job_id):
-    from .models import TrainingJob
 
-    # Record the real Celery task id against the job row (the one handed back to the caller at queue time is a client-side placeholder from
-    # .delay(); this is belt-and-suspenders in case they ever diverge).
-    TrainingJob.objects.filter(pk=training_job_id).update(task_id=self.request.id)
-
-    from .ml_pipeline import train_efficientnet
+@shared_task(name='training.train_model_task')
+def train_model_task(training_job_id):
     return train_efficientnet(training_job_id)

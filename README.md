@@ -386,96 +386,58 @@ CORS
 ## Project Architecture
 
 ```text
-nutrivision/
+nutrivision_food_recognition/
 │
-├── config/
+├── nutrivision_food_recognition/      project settings
 │   ├── settings.py
 │   ├── urls.py
-│   ├── celery.py
-│   ├── logging.py
+│   ├── celery.py                      Celery app (background training)
 │   ├── asgi.py
 │   └── wsgi.py
 │
-├── accounts/
-│   ├── migrations/
-│   ├── templates/
-│   │   └── accounts/
-│   ├── admin.py
-│   ├── apps.py
-│   ├── models.py
-│   ├── managers.py
-│   ├── forms.py
-│   ├── serializers.py
-│   ├── views.py
-│   ├── api_views.py
-│   ├── urls.py
-│   ├── backends.py
-│   ├── decorators.py
-│   └── signals.py
+├── accounts/                          users, login with email or phone, JWT
+│   ├── models.py                      custom User model
+│   ├── managers.py                    create_user / create_superuser
+│   ├── backends.py                    email-or-phone login check
+│   ├── forms.py / serializers.py
+│   ├── utils.py                       JWT tokens, cookies, JSON responses
+│   ├── decorators.py                  @jwt_required, @staff_required, @log_execution_time
+│   └── views/ (views.py, api_views.py)
 │
-├── classification/
-│   ├── migrations/
-│   ├── templates/
-│   │   └── classification/
-│   ├── admin.py
-│   ├── apps.py
-│   ├── models.py
-│   ├── forms.py
-│   ├── serializers.py
-│   ├── views.py
-│   ├── api_views.py
-│   ├── urls.py
-│   ├── tasks.py
-│   ├── decorators.py
-│   └── signals.py
+├── audit/                             audit log of important events
+│   ├── models.py                      AuditLog
+│   ├── services.py                    log_event() — called from every app
+│   └── views/ (views.py, api_views.py)
 │
-├── nutrition/
-│   ├── migrations/
-│   ├── models.py
-│   ├── serializers.py
-│   ├── views.py
-│   ├── api_views.py
-│   ├── urls.py
-│   └── ...
+├── imaging/                           datasets and uploaded images
+│   ├── models.py                      Dataset, DatasetImage, UploadedImage
+│   ├── validators.py                  image type / size / integrity checks
+│   ├── signals.py                     delete image files with their rows
+│   ├── management/commands/import_food101.py
+│   └── views/ (views.py, api_views.py)
 │
-├── audit/
-│   ├── migrations/
-│   ├── models.py
-│   ├── apps.py
-│   └── signals.py
+├── training/                          EfficientNetB0 training
+│   ├── models.py                      TrainingJob, ModelVersion
+│   ├── services.py                    active model, dataset checks
+│   ├── ml_pipeline.py                 the training steps (load → split → build → train → evaluate → save)
+│   ├── tasks.py                       Celery task that runs ml_pipeline
+│   └── views/ (views.py, api_views.py)
 │
-├── ml/
-│   ├── efficientnet.py
-│   ├── preprocessing.py
-│   ├── training.py
-│   ├── prediction.py
-│   ├── evaluation.py
-│   └── model_manager.py
+├── classification/                    predictions
+│   ├── models.py                      Prediction
+│   ├── inference.py                   load model + predict one image
+│   └── views/ (views.py, api_views.py)
 │
-├── templates/
-│   ├── base.html
-│   ├── home.html
-│   └── ...
-│
-├── static/
-│   └── js/
-│       └── script.js
-│
-├── media/
-│   ├── uploaded_images/
-│   ├── predictions/
-│   └── datasets/
-│
-├── ml_models/
-│
-├── .env
-├── .gitignore
+├── templates/                         HTML pages (Bootstrap)
+├── static/                            CSS + jQuery helpers (js/script.js)
+├── media/                             uploaded images (datasets/, uploaded_images/)
+├── trained_models/                    v1/model.keras, v2/model.keras, ...
+├── logs/                              application.log
 ├── manage.py
-├── requirements.txt
-└── README.md
+└── requirements.txt
 ```
 
-The exact architecture may evolve during implementation while preserving the project's architectural requirements.
+All views are function-based. Web pages use Django session login; the REST API (used by the pages' jQuery and the Flutter app) uses JWT tokens stored in HTTP-only cookies.
 
 ---
 
