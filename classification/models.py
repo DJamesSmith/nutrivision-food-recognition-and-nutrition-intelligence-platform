@@ -1,24 +1,23 @@
 from django.conf import settings
 from django.db import models
+
 from imaging.models import UploadedImage
 from training.models import ModelVersion
 
 
+# One prediction: which image, which model, what food it predicted and how sure it was.
 class Prediction(models.Model):
-    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='predictions')                                        # ForeignKey
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='predictions')
 
-    # SET_NULL: a prediction's historical record (class, confidence, model version, timestamp) must survive even if the source image is later cleaned up from storage.
-    uploaded_image = models.ForeignKey(UploadedImage, on_delete=models.SET_NULL, null=True, blank=True, related_name='predictions')                 # ForeignKey
+    # SET_NULL: keep the prediction in history even if the image is deleted later.
+    uploaded_image = models.ForeignKey(UploadedImage, on_delete=models.SET_NULL, null=True, blank=True, related_name='predictions')
 
-    # PROTECT: a ModelVersion that has real predictions attached to it should not be deletable — it's now part of the audit trail.
-    model_version = models.ForeignKey(ModelVersion, on_delete=models.PROTECT, related_name='predictions')                                           # ForeignKey
+    # PROTECT: a model version that has predictions cannot be deleted.
+    model_version = models.ForeignKey(ModelVersion, on_delete=models.PROTECT, related_name='predictions')
 
     predicted_class = models.CharField(max_length=150)
-    confidence = models.FloatField()
-
-    # Full probability distribution across every class the active model knows about, e.g. {"pizza": 0.94, "salad": 0.06} — kept for
-    # transparency/debugging, not just the single winning class.
-    class_probabilities = models.JSONField(default=dict, blank=True)
+    confidence = models.FloatField()                                    # 0.0 to 1.0
+    class_probabilities = models.JSONField(default=dict, blank=True)    # e.g. {"pizza": 0.94, "salad": 0.06}
 
     created_at = models.DateTimeField(auto_now_add=True)
 

@@ -1,14 +1,11 @@
 import os
+
 from django.conf import settings
 from django.core.exceptions import ValidationError
-from PIL import Image, UnidentifiedImageError
+from PIL import Image
 
-ALLOWED_IMAGE_EXTENSIONS = getattr(settings, 'ALLOWED_IMAGE_EXTENSIONS', ['.jpg', '.jpeg', '.png', '.webp'])
-MAX_IMAGE_UPLOAD_SIZE_MB = getattr(settings, 'MAX_IMAGE_UPLOAD_SIZE_MB', 10)
-
-# Pillow's reported format for each allowed extension, used as a loose MIME/content sanity check (Pillow does not give us the browser's MIME type,
-# so we check its own parsed format instead).
-_EXTENSION_TO_PIL_FORMAT = {
+# What Pillow should report for each allowed file extension.
+EXTENSION_TO_FORMAT = {
     '.jpg': 'JPEG',
     '.jpeg': 'JPEG',
     '.png': 'PNG',
@@ -16,29 +13,31 @@ _EXTENSION_TO_PIL_FORMAT = {
 }
 
 
-# Validates an uploaded image file for extension, size, and integrity. Raises django.core.exceptions.ValidationError on any failure.
-# Used by both Django forms (session uploads) and DRF serializers (API uploads) so the rules live in exactly one place.
+# Checks an uploaded image: allowed extension, not too big, and really an image.
+# Used on the ImageField of DatasetImage and UploadedImage, so every upload path is checked the same way.
 def validate_image_file(uploaded_file):
+    # 1. Extension
     ext = os.path.splitext(uploaded_file.name)[1].lower()
-    if ext not in ALLOWED_IMAGE_EXTENSIONS:
-        raise ValidationError(f"Unsupported file extension '{ext}'. Allowed: {', '.join(ALLOWED_IMAGE_EXTENSIONS)}.")
+    if ext not in settings.ALLOWED_IMAGE_EXTENSIONS:
+        raise ValidationError(f"Unsupported file extension '{ext}'. Allowed: {', '.join(settings.ALLOWED_IMAGE_EXTENSIONS)}.")
 
-    max_bytes = MAX_IMAGE_UPLOAD_SIZE_MB * 1024 * 1024
+    # 2. Size
+    max_bytes = settings.MAX_IMAGE_UPLOAD_SIZE_MB * 1024 * 1024
     if uploaded_file.size > max_bytes:
-        raise ValidationError(f"Image exceeds the maximum allowed size of {MAX_IMAGE_UPLOAD_SIZE_MB} MB.")
+        raise ValidationError(f"Image exceeds the maximum allowed size of {settings.MAX_IMAGE_UPLOAD_SIZE_MB} MB.")
 
-    # Verify the file is a genuine, uncorrupted image and that its real
-    # format roughly matches its extension.
+    # 3. Is it a real, undamaged image?
     try:
         uploaded_file.seek(0)
-        with Image.open(uploaded_file) as img:
-            img.verify()
-            detected_format = img.format
-    except (UnidentifiedImageError, OSError, ValueError):
+        image = Image.open(uploaded_file)
+        image.verify()
+        detected_format = image.format
+    except Exception:
         raise ValidationError("The uploaded file is not a valid or is a corrupted image.")
     finally:
-        uploaded_file.seek(0)
+        uploaded_file.seek(0)      # rewind so Django can save the file afterwards
 
-    expected_format = _EXTENSION_TO_PIL_FORMAT.get(ext)
+    # 4. Does the content match the extension? (e.g. a PNG renamed to .jpg)
+    expected_format = EXTENSION_TO_FORMAT.get(ext)
     if expected_format and detected_format != expected_format:
         raise ValidationError(f"File content does not match its extension (expected {expected_format}, got {detected_format}).")

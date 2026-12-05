@@ -1,5 +1,4 @@
 from django.urls import path
-
 from .views import api_views, views
 
 app_name = 'audit'

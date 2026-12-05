@@ -1,5 +1,6 @@
 from rest_framework import serializers
-from .models import Prediction
+
+from classification.models import Prediction
 
 
 class PredictionSerializer(serializers.ModelSerializer):
@@ -8,12 +9,15 @@ class PredictionSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = Prediction
-        fields = ['id', 'uploaded_image_url', 'predicted_class', 'confidence', 'class_probabilities', 'model_version', 'model_version_label', 'created_at']
-        read_only_fields = fields
+        fields = ['id', 'uploaded_image_url', 'predicted_class', 'confidence', 'class_probabilities',
+                  'model_version', 'model_version_label', 'created_at']
 
-    def get_uploaded_image_url(self, obj):
-        if not (obj.uploaded_image and obj.uploaded_image.image):
+    # Full URL of the image, e.g. http://192.168.0.105:8000/media/uploaded_images/3/abc.jpg (used by the Flutter app).
+    def get_uploaded_image_url(self, prediction):
+        if not prediction.uploaded_image:
             return None
-        url = obj.uploaded_image.image.url
+        url = prediction.uploaded_image.image.url
         request = self.context.get('request')
-        return request.build_absolute_uri(url) if request else url
+        if request:
+            return request.build_absolute_uri(url)
+        return url

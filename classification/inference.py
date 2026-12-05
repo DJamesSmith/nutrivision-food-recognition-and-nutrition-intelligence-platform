@@ -1,75 +1,46 @@
-import logging
+import numpy as np
+import tensorflow as tf
+from django.conf import settings
+from tensorflow.keras.applications.efficientnet import preprocess_input
 
-logger = logging.getLogger(__name__)
-
-# Keeps at most one Keras model resident in memory per process — the currently-active one. Avoids re-loading the model artifact from disk on
-# every single prediction request, while never letting stale versions accumulate in memory after an admin activates a different one.
-_MODEL_CACHE = {}
-
-
-# Raised when the active model artifact cannot be loaded or run.
-class InferenceError(Exception):
-    pass
+# Loading a .keras file takes a few seconds, so we keep the loaded model in memory and reuse it.
+# Key = ModelVersion id. When an admin activates another version, the old one is thrown away.
+loaded_models = {}
 
 
-def _load_keras_model(model_version):
-    cached = _MODEL_CACHE.get(model_version.id)
-    if cached is not None:
-        return cached
-    try:
-        import tensorflow as tf
-    except ImportError as exc:
-        raise InferenceError(f"TensorFlow is not available on this server: {exc}")
-    try:
-        model = tf.keras.models.load_model(model_version.model_path)
-    except (OSError, ValueError) as exc:
-        raise InferenceError(f"Could not load model artifact for version '{model_version.version}': {exc}")
-    _MODEL_CACHE.clear()
-    _MODEL_CACHE[model_version.id] = model
-    return model
+def get_keras_model(model_version):
+    if model_version.id not in loaded_models:
+        loaded_models.clear()
+        loaded_models[model_version.id] = tf.keras.models.load_model(model_version.model_path)
+    return loaded_models[model_version.id]
 
 
-# Preprocessing -> Load Active Model -> Prediction -> Class Probabilities -> Highest Probability Class.
-
-# TensorFlow/NumPy are imported lazily inside this function for the same reason as training.ml_pipeline: `manage.py check`/migrate and the rest
-# of the Django project stay importable without the ML stack installed; only a request that actually reaches this function needs it. Any
-# import failure is converted to InferenceError so the API always returns a clean JSON error instead of an unhandled 500.
-
-# Returns (predicted_class: str, confidence: float, probabilities: dict).
+# Predicts the food in one image.
+# Returns: (predicted_class, confidence, probabilities)
+#   e.g. ("pizza", 0.94, {"apple_pie": 0.01, "pizza": 0.94, ...})
 def predict_image(image_path, model_version):
-    from django.conf import settings
+    model = get_keras_model(model_version)
 
-    if not model_version.class_labels:
-        raise InferenceError("The active model version has no registered class labels.")
+    # 1. Load the image the same way as during training: 224 x 224 x 3.
+    image = tf.io.read_file(image_path)
+    image = tf.image.decode_image(image, channels=3, expand_animations=False)
+    image.set_shape([None, None, 3])
+    image = tf.image.resize(image, settings.EFFICIENTNET_IMG_SIZE)
+    image = preprocess_input(image)
 
-    model = _load_keras_model(model_version)
+    # 2. The model expects a batch of images, so make a batch of one: shape (1, 224, 224, 3).
+    batch = tf.expand_dims(image, axis=0)
 
-    try:
-        import numpy as np
-        import tensorflow as tf
-        from tensorflow.keras.applications.efficientnet import preprocess_input
-    except ImportError as exc:
-        raise InferenceError(f"TensorFlow is not available on this server: {exc}")
+    # 3. Predict -> one probability per class.
+    probabilities_array = model.predict(batch, verbose=0)[0]
 
-    img_size = settings.EFFICIENTNET_IMG_SIZE
-    try:
-        raw = tf.io.read_file(image_path)
-        image = tf.image.decode_image(raw, channels=3, expand_animations=False)
-        image.set_shape([None, None, 3])
-        image = tf.image.resize(image, img_size)
-        image = preprocess_input(image)
-        batch = tf.expand_dims(image, axis=0)
-        raw_predictions = model.predict(batch, verbose=0)[0]
-    except Exception as exc:
-        logger.exception("Inference failed for image '%s'.", image_path)
-        raise InferenceError(f"Failed to run prediction: {exc}")
+    # 4. Turn the numbers into class names.
+    probabilities = {}
+    for index, label in enumerate(model_version.class_labels):
+        probabilities[label] = float(probabilities_array[index])
 
-    probabilities = {
-        label: float(raw_predictions[index])
-        for index, label in enumerate(model_version.class_labels)
-    }
-    predicted_index = int(np.argmax(raw_predictions))
-    predicted_class = model_version.class_labels[predicted_index]
-    confidence = float(raw_predictions[predicted_index])
+    best_index = int(np.argmax(probabilities_array))
+    predicted_class = model_version.class_labels[best_index]
+    confidence = float(probabilities_array[best_index])
 
     return predicted_class, confidence, probabilities
