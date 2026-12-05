@@ -1,18 +1,18 @@
 from django.urls import path
-from .views import api_views
-from .views import views
+
+from .views import api_views, views
 
 app_name = 'accounts'
 
 urlpatterns = [
-    # TEMPLATE / WEB URLS (session authentication)
+    # Web pages (session login)
     path('', views.home_view, name='home'),
     path('register/', views.register_view, name='register'),
     path('login/', views.login_view, name='login'),
     path('logout/', views.logout_view, name='logout'),
     path('dashboard/', views.dashboard_view, name='dashboard'),
 
-    # REST API URLS (JWT authentication)
+    # REST API (JWT login)
     path('api/accounts/register/', api_views.register_api, name='api_register'),
     path('api/accounts/login/', api_views.login_api, name='api_login'),
     path('api/accounts/refresh/', api_views.refresh_api, name='api_refresh'),

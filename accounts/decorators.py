@@ -3,88 +3,56 @@ import time
 from functools import wraps
 
 from django.conf import settings
-from django.contrib.auth import get_user_model
-from django.http import JsonResponse
 
-from .utils import TokenError, decode_access_token
+from accounts.models import User
+from accounts.utils import decode_access_token, error_response
 
 logger = logging.getLogger(__name__)
-User = get_user_model()
 
 
-# Reusable JWT authentication decorator for function-based API views.
-# - Reads the access token from the HTTP-only cookie (never from a header populated by JavaScript, since JS cannot read HttpOnly cookies).
-# - Validates signature, algorithm and expiration.
-# - Resolves the user and attaches it to request.user / request.auth_payload.
-# - Returns a standardized 401 JSON error on any failure.
+# Used by the web pages: user_passes_test(is_staff_user) allows only staff/admin users.
+def is_staff_user(user):
+    return user.is_authenticated and (user.is_staff or user.is_superuser)
+
+
+# @jwt_required — put this on an API view to allow only logged-in users.
+# It reads the access token from the cookie, checks it, and puts the user on request.user.
 def jwt_required(view_func):
     @wraps(view_func)
-    def _wrapped(request, *args, **kwargs):
+    def wrapper(request, *args, **kwargs):
         token = request.COOKIES.get(settings.JWT_ACCESS_COOKIE_NAME)
+        payload, error = decode_access_token(token)
+        if error:
+            return error_response(error, status=401)
 
-        try:
-            payload = decode_access_token(token)
-        except TokenError as exc:
-            return JsonResponse({
-                "status": "error",
-                "message": str(exc),
-                "data": None
-            }, status=401)
-
-        try:
-            user = User.objects.get(pk=payload["user_id"])
-        except (User.DoesNotExist, KeyError):
-            return JsonResponse({
-                "status": "error",
-                "message": "User for this token no longer exists.",
-                "data": None
-            }, status=401)
-
+        user = User.objects.filter(pk=payload.get("user_id")).first()
+        if user is None:
+            return error_response("User for this token no longer exists.", status=401)
         if not user.is_active:
-            return JsonResponse({
-                "status": "error",
-                "message": "This account is inactive.",
-                "data": None
-            }, status=403)
+            return error_response("This account is inactive.", status=403)
 
         request.user = user
-        request.auth_payload = payload
         return view_func(request, *args, **kwargs)
-    return _wrapped
+    return wrapper
 
 
-# Stack after @jwt_required. Rejects authenticated users who are not staff/admin — used for endpoints like initiating model training.
+# @staff_required — put this under @jwt_required to allow only staff/admin users.
 def staff_required(view_func):
     @wraps(view_func)
-    def _wrapped(request, *args, **kwargs):
-        user = getattr(request, "user", None)
-        if user is None or not getattr(user, "is_authenticated", False):
-            return JsonResponse({
-                "status": "error",
-                "message": "Authentication required.",
-                "data": None
-            }, status=401)
-        if not (user.is_staff or user.is_superuser):
-            return JsonResponse({
-                "status": "error",
-                "message": "Staff/admin privileges required.",
-                "data": None
-            }, status=403)
+    def wrapper(request, *args, **kwargs):
+        if not is_staff_user(request.user):
+            return error_response("Staff/admin privileges required.", status=403)
         return view_func(request, *args, **kwargs)
-    return _wrapped
+    return wrapper
 
 
-# Reusable execution-time logging decorator. Wraps computationally expensive operations (model training, prediction, etc.) and logs how
-# long they took. Preserves the wrapped function's metadata via @wraps.
-def log_execution_time(view_func):
-    @wraps(view_func)
-    def _wrapped(*args, **kwargs):
-        start = time.perf_counter()
-        try:
-            return view_func(*args, **kwargs)
-        finally:
-            duration = time.perf_counter() - start
-            logger.info(
-                "EXECUTION_TIME | %s.%s completed in %.4fs",
-                view_func.__module__, view_func.__qualname__, duration)
-    return _wrapped
+# @log_execution_time — writes to the log how long a function took (used for prediction, upload, training).
+def log_execution_time(func):
+    @wraps(func)
+    def wrapper(*args, **kwargs):
+        start = time.time()
+        result = func(*args, **kwargs)
+        seconds = time.time() - start
+        logger.info("EXECUTION_TIME | %s took %.2f seconds", func.__name__, seconds)
+        return result
+    return wrapper

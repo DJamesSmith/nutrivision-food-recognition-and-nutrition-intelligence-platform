@@ -8,8 +8,5 @@ class AuditLogSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = AuditLog
-        fields = [
-            'id', 'event_type', 'user_email', 'actor_identifier', 'description',
-            'ip_address', 'metadata', 'reference_model', 'reference_id', 'created_at',
-        ]
-        read_only_fields = fields
+        fields = ['id', 'event_type', 'user_email', 'actor_identifier', 'description',
+                  'ip_address', 'metadata', 'reference_model', 'reference_id', 'created_at']

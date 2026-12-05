@@ -1,11 +1,9 @@
-from django.contrib.auth import get_user_model
 from rest_framework import serializers
 
-from .models import phone_validator
-
-User = get_user_model()
+from accounts.models import User, phone_validator
 
 
+# Checks the JSON sent to POST /api/accounts/register/ and creates the user.
 class RegisterSerializer(serializers.ModelSerializer):
     password = serializers.CharField(write_only=True, min_length=8)
     confirm_password = serializers.CharField(write_only=True, min_length=8)
@@ -27,32 +25,30 @@ class RegisterSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError("An account with this phone number already exists.")
         return value
 
-    def validate(self, attrs):
-        if attrs.get('password') != attrs.get('confirm_password'):
+    def validate(self, data):
+        if data['password'] != data['confirm_password']:
             raise serializers.ValidationError({"confirm_password": "Passwords do not match."})
-        return attrs
+        return data
 
     def create(self, validated_data):
-        validated_data.pop('confirm_password')
         password = validated_data.pop('password')
+        validated_data.pop('confirm_password')
         user = User(**validated_data)
         user.set_password(password)
         user.save()
         return user
 
 
+# Checks the JSON sent to POST /api/accounts/login/.
 class LoginSerializer(serializers.Serializer):
     identifier = serializers.CharField()
     password = serializers.CharField(write_only=True)
 
 
-# Public-facing representation of a user. Never exposes password, password hash, or any credential material.
+# What we send back about a user (never the password).
 class UserSerializer(serializers.ModelSerializer):
     class Meta:
         model = User
-        fields = [
-            'id', 'email', 'phone_number', 'first_name', 'last_name',
-            'is_active', 'is_staff', 'is_email_verified', 'is_phone_verified',
-            'date_joined', 'last_login',
-        ]
-        read_only_fields = fields
+        fields = ['id', 'email', 'phone_number', 'first_name', 'last_name',
+                  'is_active', 'is_staff', 'is_email_verified', 'is_phone_verified',
+                  'date_joined', 'last_login']

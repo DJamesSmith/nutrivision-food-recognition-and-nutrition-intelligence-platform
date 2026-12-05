@@ -3,21 +3,19 @@ from django.core.validators import RegexValidator
 from django.db import models
 from django.utils import timezone
 
-from .managers import CustomUserManager
+from accounts.managers import CustomUserManager
 
+# Phone numbers must look like +919876543210 (optional +, then 8 to 15 digits).
 phone_validator = RegexValidator(
     regex=r'^\+?[1-9]\d{7,14}$',
     message="Enter a valid phone number in international format, e.g. +919876543210.",
 )
 
 
+# Our own User model: users log in with email OR phone number (see accounts/backends.py).
 class User(AbstractBaseUser, PermissionsMixin):
     email = models.EmailField(unique=True, db_index=True)
-    phone_number = models.CharField(
-        max_length=16,
-        unique=True,
-        db_index=True,
-        validators=[phone_validator])
+    phone_number = models.CharField(max_length=16, unique=True, db_index=True, validators=[phone_validator])
 
     first_name = models.CharField(max_length=150)
     last_name = models.CharField(max_length=150)
@@ -34,8 +32,8 @@ class User(AbstractBaseUser, PermissionsMixin):
 
     objects = CustomUserManager()
 
-    USERNAME_FIELD = 'email'
-    REQUIRED_FIELDS = ['phone_number', 'first_name', 'last_name']
+    USERNAME_FIELD = 'email'                                      # the main login field
+    REQUIRED_FIELDS = ['phone_number', 'first_name', 'last_name']  # asked for by createsuperuser
 
     class Meta:
         db_table = 'accounts_user'

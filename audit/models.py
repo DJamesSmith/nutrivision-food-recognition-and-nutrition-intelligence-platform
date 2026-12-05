@@ -2,7 +2,10 @@ from django.conf import settings
 from django.db import models
 
 
+# One row = one important thing that happened in the app (login, upload, prediction, training...).
 class AuditLog(models.Model):
+
+    # The list of event types we record.
     class EventType(models.TextChoices):
         USER_REGISTERED = 'USER_REGISTERED', 'User Registered'
         USER_LOGIN = 'USER_LOGIN', 'User Login'
@@ -17,19 +20,15 @@ class AuditLog(models.Model):
 
     event_type = models.CharField(max_length=32, choices=EventType.choices, db_index=True)
 
-    # Nullable + SET_NULL: a deleted user's audit trail must survive the user's deletion (compliance/forensics), so we never cascade-delete logs.
-    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='audit_logs')                     # ForeignKey
-    # Preserves a human-readable identifier even after the user is gone.
-    actor_identifier = models.CharField(max_length=254, blank=True)
+    # SET_NULL: if the user is deleted, keep their log rows (just without the link).
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='audit_logs')
+    actor_identifier = models.CharField(max_length=254, blank=True)    # e.g. the user's email, kept as plain text
 
     description = models.CharField(max_length=500, blank=True)
     ip_address = models.GenericIPAddressField(null=True, blank=True)
+    metadata = models.JSONField(default=dict, blank=True)              # extra details, e.g. {"validation_accuracy": 0.81}
 
-    # Free-form, non-sensitive contextual data (e.g. {"model_version": "v3"}). Never store passwords, tokens, or other credential material here.
-    metadata = models.JSONField(default=dict, blank=True)
-
-    # Loose reference to whatever object the event concerns (a prediction id, a training job id, ...) without requiring a hard FK/contenttypes
-    # dependency across apps that may not exist yet in earlier phases.
+    # Which object the event is about, e.g. reference_model="Prediction", reference_id="12".
     reference_model = models.CharField(max_length=100, blank=True)
     reference_id = models.CharField(max_length=64, blank=True)
 
@@ -46,5 +45,4 @@ class AuditLog(models.Model):
         ]
 
     def __str__(self):
-        who = self.actor_identifier or (self.user_id and f"user #{self.user_id}") or "anonymous"
-        return f"[{self.created_at:%Y-%m-%d %H:%M:%S}] {self.event_type} — {who}"
+        return f"{self.created_at:%Y-%m-%d %H:%M:%S} {self.event_type} {self.actor_identifier}"
