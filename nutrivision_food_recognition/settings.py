@@ -5,13 +5,21 @@ from dotenv import load_dotenv
 BASE_DIR = Path(__file__).resolve().parent.parent
 
 load_dotenv(BASE_DIR / ".env")
+
+# Reads comma-separated value from .env
+def env_list(name):
+    value = os.getenv(name, "")
+    return [item.strip() for item in value.split(",") if item.strip()]
+
 SECRET_KEY = os.getenv("SECRET_KEY")
 DEBUG = os.getenv("DEBUG", "True").strip().lower() == "true"
 ALLOWED_HOSTS = ['127.0.0.1', 'localhost', '192.168.0.105']
-CSRF_TRUSTED_ORIGINS = [o.strip() for o in os.getenv("CSRF_TRUSTED_ORIGINS", "").split(",") if o.strip()]
+# CSRF_TRUSTED_ORIGINS = [o.strip() for o in os.getenv("CSRF_TRUSTED_ORIGINS", "").split(",") if o.strip()]
+CSRF_TRUSTED_ORIGINS = env_list("CSRF_TRUSTED_ORIGINS")
 
 AUTH_USER_MODEL = 'accounts.User'
 
+# Our backend lets users log in with email OR phone number (accounts/backends.py)
 AUTHENTICATION_BACKENDS = [
     'accounts.backends.EmailOrPhoneBackend',
     'django.contrib.auth.backends.ModelBackend',
@@ -90,33 +98,33 @@ TIME_ZONE = 'UTC'
 USE_I18N = True
 USE_TZ = True
 
+DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
+
+# ------------------------------- STATIC & MEDIA FILES -------------------------------
+
 STATIC_URL = 'static/'
 STATICFILES_DIRS = [BASE_DIR / "static"]
 STATIC_ROOT = BASE_DIR / "staticfiles"
 
+# Uploaded images are saved here:
+#   media/datasets/<dataset_id>/<class_label>/...   training images
+#   media/uploaded_images/<user_id>/...             images uploaded for prediction
 MEDIA_URL = '/media/'
 MEDIA_ROOT = BASE_DIR / "media"
-# Sub-structure (created automatically by each model's upload_to path):
-#   media/datasets/<dataset_id>/<class_label>/...   (imaging.DatasetImage)
-#   media/uploaded_images/<user_id>/...             (imaging.UploadedImage)
-#   media/predictions/                              -> classification app
 
-# Shared image-upload constraints, enforced by imaging.validators
+# Image upload rules (checked in imaging/validators.py)
 # (used by both the ModelForm and the DRF serializer paths).
 ALLOWED_IMAGE_EXTENSIONS = ['.jpg', '.jpeg', '.png', '.webp']
 MAX_IMAGE_UPLOAD_SIZE_MB = 10
 
+# Django rejects request bodies bigger than this (a little more than one image)
 DATA_UPLOAD_MAX_MEMORY_SIZE = (MAX_IMAGE_UPLOAD_SIZE_MB + 2) * 1024 * 1024
 FILE_UPLOAD_MAX_MEMORY_SIZE = DATA_UPLOAD_MAX_MEMORY_SIZE
 
-DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 
-MAILERS = {
-    'default': {
-        'BACKEND': 'django.core.mail.backends.console.EmailBackend',
-    },
-}
-
+# ------------------------------- EMAIL -------------------------------
+# Emails are printed in the terminal while developing.
+EMAIL_BACKEND = 'django.core.mail.backends.console.EmailBackend'
 DEFAULT_FROM_EMAIL = os.getenv("DEFAULT_FROM_EMAIL", "noreply@nutrivision.local")
 
 # DJANGO REST FRAMEWORK
@@ -133,11 +141,7 @@ REST_FRAMEWORK = {
 
 # CORS
 CORS_ALLOW_ALL_ORIGINS = False  # Never True outside local/dev experimentation
-CORS_ALLOWED_ORIGINS = [
-    origin.strip()
-    for origin in os.getenv("CORS_ALLOWED_ORIGINS", "").split(",")
-    if origin.strip()
-]
+CORS_ALLOWED_ORIGINS = env_list("CORS_ALLOWED_ORIGINS")
 CORS_ALLOW_CREDENTIALS = True
 
 # ------------------------------- TRANSPORT / COOKIE SECURITY -------------------------------
