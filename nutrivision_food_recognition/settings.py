@@ -127,46 +127,45 @@ FILE_UPLOAD_MAX_MEMORY_SIZE = DATA_UPLOAD_MAX_MEMORY_SIZE
 EMAIL_BACKEND = 'django.core.mail.backends.console.EmailBackend'
 DEFAULT_FROM_EMAIL = os.getenv("DEFAULT_FROM_EMAIL", "noreply@nutrivision.local")
 
-# DJANGO REST FRAMEWORK
-# Authentication for browsable-API/admin convenience only. Actual API auth is enforced explicitly via accounts.decorators.jwt_required on each api_views.py function, per architectural requirement.
+# ------------------------------- DJANGO REST FRAMEWORK -------------------------------
+# We check the login ourselves with @jwt_required on each API view, so DRF's own authentication is off.
 REST_FRAMEWORK = {
     'DEFAULT_AUTHENTICATION_CLASSES': [],
-    'DEFAULT_PERMISSION_CLASSES': [
-        'rest_framework.permissions.AllowAny',
-    ],
-    'DEFAULT_RENDERER_CLASSES': [
-        'rest_framework.renderers.JSONRenderer',
-    ],
+    'DEFAULT_PERMISSION_CLASSES': ['rest_framework.permissions.AllowAny'],
+    'DEFAULT_RENDERER_CLASSES': ['rest_framework.renderers.JSONRenderer'],
 }
 
+# ------------------------------- CORS (other websites calling our API) -------------------------------
+
 # CORS
-CORS_ALLOW_ALL_ORIGINS = False  # Never True outside local/dev experimentation
+CORS_ALLOW_ALL_ORIGINS = False                                  # Never True outside local/dev experimentation
 CORS_ALLOWED_ORIGINS = env_list("CORS_ALLOWED_ORIGINS")
 CORS_ALLOW_CREDENTIALS = True
 
 # ------------------------------- TRANSPORT / COOKIE SECURITY -------------------------------
+# Cookies need HTTPS only in production (DEBUG=False).
 
-SECURE_COOKIES = os.getenv("SECURE_COOKIES", str(not DEBUG)).strip().lower() == "true"
+SECURE_COOKIES = os.getenv("SECURE_COOKIES", str(not DEBUG)).lower() == "true"
 
 SESSION_COOKIE_SECURE = SECURE_COOKIES
 SESSION_COOKIE_HTTPONLY = True
 SESSION_COOKIE_SAMESITE = 'Lax'
 
 CSRF_COOKIE_SECURE = SECURE_COOKIES
-CSRF_COOKIE_HTTPONLY = False
+CSRF_COOKIE_HTTPONLY = False                        # must stay False: static/js/script.js reads the csrftoken cookie for AJAX calls
 CSRF_COOKIE_SAMESITE = 'Lax'
 
 
 SECURE_CONTENT_TYPE_NOSNIFF = True
 SECURE_REFERRER_POLICY = 'same-origin'
-X_FRAME_OPTIONS = 'DENY'  # nothing in this app is meant to be embedded in an iframe
+X_FRAME_OPTIONS = 'DENY'                            # nothing in this app is meant to be embedded in an iframe
 
 SECURE_SSL_REDIRECT = os.getenv("SECURE_SSL_REDIRECT", "False").strip().lower() == "true"
 SECURE_HSTS_SECONDS = int(os.getenv("SECURE_HSTS_SECONDS", "0"))
 SECURE_HSTS_INCLUDE_SUBDOMAINS = SECURE_HSTS_SECONDS > 0
 SECURE_HSTS_PRELOAD = SECURE_HSTS_SECONDS > 0
 
-# ------------------------------- JWT -------------------------------
+# ------------------------------- JWT (see accounts/utils.py) -------------------------------
 
 # JWT CONFIGURATION (custom implementation — see accounts/utils.py)
 JWT_SECRET_KEY = os.getenv("JWT_SECRET_KEY")
@@ -180,11 +179,11 @@ JWT_ACCESS_COOKIE_NAME = "access_token"
 JWT_REFRESH_COOKIE_NAME = "refresh_token"
 
 # Cookies must be Secure in production (HTTPS). Kept False here because local dev over plain http:// on a LAN IP (192.168.0.105) is not HTTPS.
-JWT_COOKIE_SECURE = not DEBUG
-JWT_COOKIE_HTTPONLY = True
+JWT_COOKIE_SECURE = not DEBUG                        # False on the local network (plain http), True in production
+JWT_COOKIE_HTTPONLY = True                           # JavaScript cannot read the token
 JWT_COOKIE_SAMESITE = "Lax"
 
-# ------------------------------- REDIS - CELERY -------------------------------
+# ------------------------------- REDIS - CELERY (background training) -------------------------------
 
 # REDIS / CELERY
 REDIS_URL = os.getenv("REDIS_URL")
@@ -196,28 +195,29 @@ CELERY_RESULT_SERIALIZER = 'json'
 CELERY_TIMEZONE = TIME_ZONE
 CELERY_TASK_TRACK_STARTED = True
 # Safety ceiling: EfficientNetB0 training jobs are long-running but must not be allowed to hang a worker forever.
-CELERY_TASK_TIME_LIMIT = 60 * 60 * 6    # 6 hours
-CELERY_WORKER_PREFETCH_MULTIPLIER = 1   # one training job per worker slot at a time
+CELERY_TASK_TIME_LIMIT = 60 * 60 * 6    # stop a training job after 6 hours
+CELERY_WORKER_PREFETCH_MULTIPLIER = 1   # a worker takes one training job per worker slot at a time
 
-# ----------------- MACHINE LEARNING / EFFICIENTNETB0 TRAINING -----------------
+# ----------------- DEEP LEARNING / EFFICIENTNETB0 TRAINING (training/ml_pipeline.py) -----------------
 
 # Trained model artifacts live outside MEDIA_ROOT — they are never directly served/downloaded, only loaded by the prediction pipeline via
 # ModelVersion.model_path (training.services.get_active_model_version()), so no path is ever hard-coded elsewhere in the project.
-TRAINED_MODELS_DIR = BASE_DIR / "trained_models"
+TRAINED_MODELS_DIR = BASE_DIR / "trained_models"            # trained_models/v1/model.keras, v2/...
 TRAINED_MODELS_DIR.mkdir(exist_ok=True)
 
-EFFICIENTNET_IMG_SIZE = (224, 224)
-EFFICIENTNET_INPUT_SHAPE = (224, 224, 3)
+EFFICIENTNET_IMG_SIZE = (224, 224)                  # EfficientNetB0 expects 224 x 224 images
+EFFICIENTNET_INPUT_SHAPE = (224, 224, 3)            # 3 = red, green, blue
 
 DEFAULT_TRAINING_BATCH_SIZE = 32
-DEFAULT_TRAINING_EPOCHS_HEAD = 10
-DEFAULT_TRAINING_EPOCHS_FINE_TUNE = 5
-DEFAULT_VALIDATION_SPLIT = 0.2
+DEFAULT_TRAINING_EPOCHS_HEAD = 10                   # epochs for training our last layer
+DEFAULT_TRAINING_EPOCHS_FINE_TUNE = 5               # extra epochs for fine-tuning (0 = skip fine-tuning)
+DEFAULT_VALIDATION_SPLIT = 0.2                      # 20% of the images are used for validation
 
 # A class needs at least this many images before a dataset is considered trainable — keeps a lopsided/incomplete dataset from silently producing a useless model.
-MIN_IMAGES_PER_CLASS_FOR_TRAINING = 10
+MIN_IMAGES_PER_CLASS_FOR_TRAINING = 10              # every class needs at least this many images
 
 # ----------------------------------- LOGGING -----------------------------------
+# Log messages go to the terminal and to logs/application.log
 LOG_DIR = BASE_DIR / "logs"
 LOG_DIR.mkdir(exist_ok=True)
 
@@ -238,11 +238,12 @@ LOGGING = {
         'file': {
             'class': 'logging.handlers.RotatingFileHandler',
             'filename': LOG_DIR / "application.log",
-            'maxBytes': 5 * 1024 * 1024,
+            'maxBytes': 5 * 1024 * 1024,                 # start a new file after 5 MB
             'backupCount': 5,
             'formatter': 'verbose',
         },
     },
+    # Our apps' loggers (accounts, training, ...) all use these root settings
     'root': {
         'handlers': ['console', 'file'],
         'level': 'INFO',
@@ -251,31 +252,6 @@ LOGGING = {
         'django': {
             'handlers': ['console', 'file'],
             'level': 'INFO',
-            'propagate': False,
-        },
-        'accounts': {
-            'handlers': ['console', 'file'],
-            'level': 'DEBUG' if DEBUG else 'INFO',
-            'propagate': False,
-        },
-        'audit': {
-            'handlers': ['console', 'file'],
-            'level': 'DEBUG' if DEBUG else 'INFO',
-            'propagate': False,
-        },
-        'imaging': {
-            'handlers': ['console', 'file'],
-            'level': 'DEBUG' if DEBUG else 'INFO',
-            'propagate': False,
-        },
-        'training': {
-            'handlers': ['console', 'file'],
-            'level': 'DEBUG' if DEBUG else 'INFO',
-            'propagate': False,
-        },
-        'classification': {
-            'handlers': ['console', 'file'],
-            'level': 'DEBUG' if DEBUG else 'INFO',
             'propagate': False,
         },
     },
