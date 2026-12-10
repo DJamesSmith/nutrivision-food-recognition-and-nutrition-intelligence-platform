@@ -14,7 +14,6 @@ def env_list(name):
 SECRET_KEY = os.getenv("SECRET_KEY")
 DEBUG = os.getenv("DEBUG", "True").strip().lower() == "true"
 ALLOWED_HOSTS = ['127.0.0.1', 'localhost', '192.168.0.105']
-# CSRF_TRUSTED_ORIGINS = [o.strip() for o in os.getenv("CSRF_TRUSTED_ORIGINS", "").split(",") if o.strip()]
 CSRF_TRUSTED_ORIGINS = env_list("CSRF_TRUSTED_ORIGINS")
 
 AUTH_USER_MODEL = 'accounts.User'
